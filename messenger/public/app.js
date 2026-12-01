@@ -202,6 +202,7 @@
 
   function stop() {
     state.started = false;
+    state.me = null; // لا تحديث لـ last_seen بعد الخروج
     clearInterval(heartbeat);
     sb.removeAllChannels();
     dbChannel = lobby = null;
