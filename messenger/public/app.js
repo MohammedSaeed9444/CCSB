@@ -55,6 +55,8 @@
     const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
     clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), 3000);
   }
+  // استعلامات supabase-js لا تُنفَّذ إلا عند await/then، فهذه تُطلقها دون انتظار
+  const fire = (q) => q.then(({ error }) => { if (error) console.warn(error.message); });
   const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
   // تحويل صف قاعدة البيانات إلى شكل الرسالة في الواجهة
@@ -189,7 +191,7 @@
     renderMe();
     renderList();
     subscribe();
-    sb.rpc('mark_delivered');
+    fire(sb.rpc('mark_delivered'));
     touchLastSeen();
     heartbeat = setInterval(touchLastSeen, 60e3);
     if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
@@ -205,7 +207,7 @@
 
   function touchLastSeen() {
     if (!state.me) return Promise.resolve();
-    return sb.from('profiles').update({ last_seen: new Date().toISOString() }).eq('id', state.me.id);
+    return fire(sb.from('profiles').update({ last_seen: new Date().toISOString() }).eq('id', state.me.id));
   }
   window.addEventListener('pagehide', touchLastSeen);
 
@@ -253,7 +255,7 @@
       });
   }
 
-  const deliveredSoon = debounce(() => sb.rpc('mark_delivered'), 400);
+  const deliveredSoon = debounce(() => fire(sb.rpc('mark_delivered')), 400);
 
   function onMessage(m) {
     const chat = state.chats.get(m.chatId);
@@ -555,7 +557,7 @@
     if (!state.current || document.hidden) return;
     const chat = state.chats.get(state.current);
     if (chat && chat.unread) { chat.unread = 0; renderList(); }
-    sb.rpc('mark_read', { p_chat: state.current });
+    fire(sb.rpc('mark_read', { p_chat: state.current }));
   }
   document.addEventListener('visibilitychange', markRead);
 
