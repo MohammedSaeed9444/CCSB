@@ -1,0 +1,5 @@
+node_modules/
+messenger/data.json
+messenger/uploads/
+.claude/settings.local.json
+.env

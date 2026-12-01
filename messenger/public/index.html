@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>مِرسال</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- شاشة الدخول -->
+  <section id="auth" class="auth hidden">
+    <form id="authForm" class="auth-card" autocomplete="on">
+      <div class="logo">
+        <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 10h32a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H20l-9 7v-7H8a4 4 0 0 1-4-4V14a4 4 0 0 1 4-4z" fill="currentColor"/><path d="M14 20h20M14 26h13" stroke="var(--accent-ink)" stroke-width="3" stroke-linecap="round"/></svg>
+      </div>
+      <h1>مِرسال</h1>
+      <p class="muted">سجّل الدخول، أو أنشئ حسابًا جديدًا بنفس الخطوة.</p>
+      <label>اسم المستخدم
+        <input id="authUser" name="username" dir="ltr" placeholder="ahmed" required minlength="3" maxlength="24" pattern="[A-Za-z0-9_.]+" autocomplete="username" />
+      </label>
+      <label>الاسم الظاهر <span class="muted small">(للحسابات الجديدة)</span>
+        <input id="authName" name="name" placeholder="أحمد" maxlength="40" />
+      </label>
+      <label>كلمة المرور
+        <input id="authPass" name="password" type="password" required minlength="4" autocomplete="current-password" />
+      </label>
+      <p id="authError" class="error" role="alert"></p>
+      <button class="btn primary" type="submit">دخول</button>
+    </form>
+  </section>
+
+  <!-- التطبيق -->
+  <main id="app" class="app hidden">
+    <aside class="sidebar">
+      <header class="side-head">
+        <button id="meBtn" class="avatar-btn" title="الملف الشخصي"></button>
+        <div class="side-title">مِرسال</div>
+        <div class="icons">
+          <button class="icon" id="newGroupBtn" title="مجموعة جديدة">
+            <svg viewBox="0 0 24 24"><path d="M16 11a3 3 0 1 0-3-3 3 3 0 0 0 3 3zm-8 0a3 3 0 1 0-3-3 3 3 0 0 0 3 3zm0 2c-2.7 0-6 1.3-6 3.5V19h12v-2.5C14 14.3 10.7 13 8 13zm8 0c-.3 0-.7 0-1 .1a4.4 4.4 0 0 1 2 3.4V19h5v-2.5c0-2.2-3.3-3.5-6-3.5z"/></svg>
+          </button>
+          <button class="icon" id="themeBtn" title="الوضع الليلي">
+            <svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+          </button>
+          <button class="icon" id="logoutBtn" title="تسجيل الخروج">
+            <svg viewBox="0 0 24 24"><path d="M10 17l1.4-1.4L8.8 13H20v-2H8.8l2.6-2.6L10 7l-5 5zM4 5h8V3H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8v-2H4z"/></svg>
+          </button>
+        </div>
+      </header>
+      <div class="search">
+        <svg viewBox="0 0 24 24"><path d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 14 15.5l.3.3v.8l5 5 1.5-1.5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>
+        <input id="search" placeholder="ابحث أو ابدأ محادثة جديدة" />
+      </div>
+      <nav class="tabs">
+        <button class="tab active" data-tab="chats">المحادثات <span id="totalUnread" class="pill hidden"></span></button>
+        <button class="tab" data-tab="contacts">جهات الاتصال</button>
+      </nav>
+      <ul id="list" class="list"></ul>
+    </aside>
+
+    <section class="chat" id="chatPane">
+      <div id="empty" class="empty">
+        <div class="empty-art">
+          <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 10h32a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H20l-9 7v-7H8a4 4 0 0 1-4-4V14a4 4 0 0 1 4-4z" fill="currentColor"/></svg>
+        </div>
+        <h2>مرحبًا بك في مِرسال</h2>
+        <p class="muted">اختر محادثة من القائمة، أو افتح «جهات الاتصال» لبدء محادثة جديدة.</p>
+      </div>
+
+      <div id="conv" class="conv hidden">
+        <header class="chat-head">
+          <button class="icon back" id="backBtn" title="رجوع">
+            <svg viewBox="0 0 24 24"><path d="M4 11h12.2l-5.6-5.6L12 4l8 8-8 8-1.4-1.4 5.6-5.6H4z"/></svg>
+          </button>
+          <div id="chatAvatar" class="avatar"></div>
+          <div class="chat-meta">
+            <div id="chatName" class="chat-name"></div>
+            <div id="chatStatus" class="chat-status"></div>
+          </div>
+        </header>
+
+        <div id="messages" class="messages"></div>
+        <button id="toBottom" class="to-bottom hidden" title="إلى الأسفل">
+          <svg viewBox="0 0 24 24"><path d="M7.4 8.6 12 13.2l4.6-4.6L18 10l-6 6-6-6z"/></svg>
+        </button>
+
+        <div id="replyBar" class="reply-bar hidden">
+          <div class="reply-inner">
+            <div id="replyWho" class="reply-who"></div>
+            <div id="replyText" class="reply-text"></div>
+          </div>
+          <button class="icon" id="cancelReply" title="إلغاء">✕</button>
+        </div>
+
+        <div id="emojiPanel" class="emoji-panel hidden"></div>
+
+        <form id="composer" class="composer">
+          <button type="button" class="icon" id="emojiBtn" title="رموز تعبيرية">
+            <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8zm-3.5-9A1.5 1.5 0 1 0 7 9.5 1.5 1.5 0 0 0 8.5 11zm7 0A1.5 1.5 0 1 0 14 9.5a1.5 1.5 0 0 0 1.5 1.5zM12 17.5a5.5 5.5 0 0 0 5.1-3.5H6.9a5.5 5.5 0 0 0 5.1 3.5z"/></svg>
+          </button>
+          <button type="button" class="icon" id="attachBtn" title="إرسال صورة">
+            <svg viewBox="0 0 24 24"><path d="M16.5 6v11.5a4 4 0 0 1-8 0V5a2.5 2.5 0 0 1 5 0v10.5a1 1 0 0 1-2 0V6H10v9.5a2.5 2.5 0 0 0 5 0V5a4 4 0 0 0-8 0v12.5a5.5 5.5 0 0 0 11 0V6z"/></svg>
+          </button>
+          <input type="file" id="fileInput" accept="image/*" hidden />
+          <textarea id="input" rows="1" placeholder="اكتب رسالة" maxlength="4000"></textarea>
+          <button type="submit" class="send" id="sendBtn" title="إرسال">
+            <svg viewBox="0 0 24 24"><path d="M2 21 23 12 2 3v7l15 2-15 2z" transform="scale(-1 1) translate(-24 0)"/></svg>
+          </button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <!-- نافذة: مجموعة جديدة -->
+  <dialog id="groupDlg" class="dlg">
+    <form method="dialog" id="groupForm">
+      <h3>مجموعة جديدة</h3>
+      <label>اسم المجموعة <input id="groupName" maxlength="50" required /></label>
+      <div class="muted small">الأعضاء</div>
+      <ul id="groupMembers" class="pick"></ul>
+      <p id="groupError" class="error"></p>
+      <div class="dlg-actions">
+        <button value="cancel" class="btn" formnovalidate>إلغاء</button>
+        <button value="ok" class="btn primary" id="groupCreate">إنشاء</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- نافذة: الملف الشخصي -->
+  <dialog id="profileDlg" class="dlg">
+    <form method="dialog" id="profileForm">
+      <h3>ملفي الشخصي</h3>
+      <div id="profileAvatar" class="avatar xl"></div>
+      <div class="muted small center" id="profileUser" dir="ltr"></div>
+      <label>الاسم <input id="profileName" maxlength="40" required /></label>
+      <label>النبذة <input id="profileAbout" maxlength="140" /></label>
+      <div class="dlg-actions">
+        <button value="cancel" class="btn" formnovalidate>إلغاء</button>
+        <button value="ok" class="btn primary">حفظ</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- عارض الصور -->
+  <div id="viewer" class="viewer hidden"><img alt="" /></div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
