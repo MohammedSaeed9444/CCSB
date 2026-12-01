@@ -163,7 +163,7 @@
 
   sb.auth.onAuthStateChange((event, session) => {
     if (session?.user) {
-      if (!state.started) setTimeout(() => start(session.user), 0);
+      setTimeout(() => start(session.user), 0);
     } else if (event === 'SIGNED_OUT' || event === 'INITIAL_SESSION') {
       stop();
       showAuth();
@@ -179,6 +179,8 @@
 
   // ---------- التشغيل ----------
   async function start(user) {
+    // onAuthStateChange قد يطلق أكثر من حدث عند الدخول؛ نشغّل مرة واحدة فقط
+    if (state.started) return;
     state.started = true;
     const [{ data: profiles, error: pErr }] = await Promise.all([sb.from('profiles').select('*')]);
     if (pErr) { toast('تعذّر تحميل البيانات: ' + pErr.message); state.started = false; return; }
@@ -201,8 +203,7 @@
   function stop() {
     state.started = false;
     clearInterval(heartbeat);
-    if (dbChannel) sb.removeChannel(dbChannel);
-    if (lobby) sb.removeChannel(lobby);
+    sb.removeAllChannels();
     dbChannel = lobby = null;
   }
 
