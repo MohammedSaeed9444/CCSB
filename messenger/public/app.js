@@ -173,7 +173,7 @@
   $('#logoutBtn').addEventListener('click', async () => {
     if (!confirm('هل تريد تسجيل الخروج؟')) return;
     await touchLastSeen();
-    await sb.auth.signOut();
+    await sb.auth.signOut({ scope: 'local' }); // هذا الجهاز فقط
     location.reload();
   });
 
