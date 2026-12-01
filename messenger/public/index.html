@@ -16,18 +16,25 @@
         <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 10h32a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H20l-9 7v-7H8a4 4 0 0 1-4-4V14a4 4 0 0 1 4-4z" fill="currentColor"/><path d="M14 20h20M14 26h13" stroke="var(--accent-ink)" stroke-width="3" stroke-linecap="round"/></svg>
       </div>
       <h1>مِرسال</h1>
-      <p class="muted">سجّل الدخول، أو أنشئ حسابًا جديدًا بنفس الخطوة.</p>
-      <label>اسم المستخدم
-        <input id="authUser" name="username" dir="ltr" placeholder="ahmed" required minlength="3" maxlength="24" pattern="[A-Za-z0-9_.]+" autocomplete="username" />
+      <div class="seg" role="tablist">
+        <button type="button" class="seg-btn active" data-mode="login">تسجيل الدخول</button>
+        <button type="button" class="seg-btn" data-mode="signup">حساب جديد</button>
+      </div>
+      <label>البريد الإلكتروني
+        <input id="authEmail" type="email" dir="ltr" required autocomplete="email" />
       </label>
-      <label>الاسم الظاهر <span class="muted small">(للحسابات الجديدة)</span>
-        <input id="authName" name="name" placeholder="أحمد" maxlength="40" />
+      <label class="signup-only hidden">اسم المستخدم
+        <input id="authUser" dir="ltr" placeholder="ahmed" minlength="3" maxlength="24" pattern="[A-Za-z0-9_.]+" autocomplete="username" />
+      </label>
+      <label class="signup-only hidden">الاسم الظاهر
+        <input id="authName" placeholder="أحمد" maxlength="40" />
       </label>
       <label>كلمة المرور
-        <input id="authPass" name="password" type="password" required minlength="4" autocomplete="current-password" />
+        <input id="authPass" type="password" required minlength="6" autocomplete="current-password" />
       </label>
       <p id="authError" class="error" role="alert"></p>
-      <button class="btn primary" type="submit">دخول</button>
+      <p id="authInfo" class="info hidden"></p>
+      <button class="btn primary" type="submit" id="authSubmit">دخول</button>
     </form>
   </section>
 
@@ -147,7 +154,8 @@
   <div id="viewer" class="viewer hidden"><img alt="" /></div>
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/socket.io/socket.io.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

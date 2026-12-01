@@ -3,3 +3,5 @@ messenger/data.json
 messenger/uploads/
 .claude/settings.local.json
 .env
+/CCSB/
+.vercel

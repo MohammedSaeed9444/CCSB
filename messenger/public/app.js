@@ -1,21 +1,25 @@
-// مِرسال — واجهة العميل
+// مِرسال — واجهة العميل (Supabase: Auth + Postgres + Realtime + Storage)
 (() => {
   const $ = (s) => document.querySelector(s);
   const LOCALE = 'ar-u-nu-latn';
-  const TOKEN_KEY = 'mirsal_token';
+  const BUCKET = 'chat-images';
+  const { supabaseUrl, supabaseKey } = window.MIRSAL_CONFIG;
+  const sb = window.supabase.createClient(supabaseUrl, supabaseKey);
 
   const state = {
-    me: null,
-    users: new Map(),
-    chats: new Map(),
-    messages: new Map(), // chatId -> []
+    me: null,               // profile
+    users: new Map(),       // id -> profile (+ online)
+    chats: new Map(),       // id -> { id, type, name, created_at, members: Map(user_id -> {last_read_at,last_delivered_at}), last, unread }
+    messages: new Map(),    // chatId -> [msg]
     current: null,
     tab: 'chats',
-    typing: new Map(), // chatId -> Set(username)
+    typing: new Map(),      // chatId -> Map(userId -> timeout)
     replyTo: null,
+    online: new Set(),
+    started: false,
   };
-
-  const socket = io();
+  let dbChannel = null, lobby = null, heartbeat = null;
+  const signedUrls = new Map(); // path -> url
 
   // ---------- أدوات ----------
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -41,14 +45,23 @@
     return d.length > 12 ? new Date(ts).toLocaleDateString(LOCALE, { day: 'numeric', month: 'numeric', year: '2-digit' }) : d;
   }
   function lastSeenText(u) {
-    if (u.online) return 'متصل الآن';
-    if (!u.lastSeen) return '';
-    return 'آخر ظهور ' + (sameDay(u.lastSeen, Date.now()) ? 'اليوم' : fmtDay(u.lastSeen)) + ' الساعة ' + fmtTime(u.lastSeen);
+    if (!u) return '';
+    if (state.online.has(u.id)) return 'متصل الآن';
+    if (!u.last_seen) return '';
+    const t = new Date(u.last_seen).getTime();
+    return 'آخر ظهور ' + (sameDay(t, Date.now()) ? 'اليوم' : fmtDay(t)) + ' الساعة ' + fmtTime(t);
   }
   function toast(msg) {
     const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
-    clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), 2600);
+    clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add('hidden'), 3000);
   }
+  const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+  // تحويل صف قاعدة البيانات إلى شكل الرسالة في الواجهة
+  const toMsg = (r) => ({
+    id: r.id, chatId: r.chat_id, from: r.sender_id, text: r.body || '', imagePath: r.image_path,
+    replyTo: r.reply_to, system: r.is_system, deleted: r.deleted, ts: new Date(r.created_at).getTime(),
+  });
 
   const ICON = {
     check: '<svg viewBox="0 0 24 24"><path d="M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4z"/></svg>',
@@ -60,87 +73,255 @@
   };
 
   function avatarHtml({ name, color, online, group }, cls = '') {
-    return `<div class="avatar ${cls} ${group ? 'group' : ''}" style="background:${color}">${group ? '👥' : esc(initial(name))}${online ? '<span class="dot"></span>' : ''}</div>`;
+    return `<div class="avatar ${cls} ${group ? 'group' : ''}" style="background:${esc(color)}">${group ? '👥' : esc(initial(name))}${online ? '<span class="dot"></span>' : ''}</div>`;
   }
 
-  // معلومات العرض لأي محادثة
   function chatInfo(chat) {
-    if (chat.type === 'group') {
-      return { name: chat.name, color: hashColor(chat.id), group: true, online: false };
-    }
-    const other = state.users.get(chat.members.find((m) => m !== state.me.username)) || { name: '؟', color: '#999' };
-    return { name: other.name, color: other.color, online: other.online, user: other };
+    if (chat.type === 'group') return { name: chat.name, color: hashColor(chat.id), group: true, online: false };
+    const otherId = [...chat.members.keys()].find((m) => m !== state.me.id);
+    const other = state.users.get(otherId) || { name: '؟', color: '#999' };
+    return { name: other.name, color: other.color, online: state.online.has(otherId), user: other };
   }
 
   function statusIcon(m) {
     if (m.pending) return ICON.clock;
     const chat = state.chats.get(m.chatId);
-    const others = chat ? chat.members.filter((x) => x !== m.from) : [];
-    if (others.length && others.every((x) => m.readBy.includes(x))) return `<span class="read">${ICON.dbl}</span>`;
-    if (others.length && others.every((x) => m.deliveredTo.includes(x))) return ICON.dbl;
+    if (!chat) return ICON.check;
+    const others = [...chat.members.entries()].filter(([uid]) => uid !== m.from).map(([, v]) => v);
+    if (!others.length) return ICON.check;
+    if (others.every((v) => new Date(v.last_read_at).getTime() >= m.ts)) return `<span class="read">${ICON.dbl}</span>`;
+    if (others.every((v) => new Date(v.last_delivered_at).getTime() >= m.ts)) return ICON.dbl;
     return ICON.check;
   }
 
   function previewText(m) {
     if (!m) return '';
     if (m.deleted) return '🚫 تم حذف هذه الرسالة';
-    if (m.image && !m.text) return ICON.photo + ' صورة';
-    return (m.image ? ICON.photo : '') + esc(m.text);
+    if (m.imagePath && !m.text) return ICON.photo + ' صورة';
+    return (m.imagePath ? ICON.photo : '') + esc(m.text);
   }
 
   // ---------- المصادقة ----------
+  let authMode = 'login';
+  document.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
+    authMode = b.dataset.mode;
+    document.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('active', x === b));
+    document.querySelectorAll('.signup-only').forEach((el) => el.classList.toggle('hidden', authMode !== 'signup'));
+    $('#authUser').required = authMode === 'signup';
+    $('#authSubmit').textContent = authMode === 'signup' ? 'إنشاء الحساب' : 'دخول';
+    $('#authPass').autocomplete = authMode === 'signup' ? 'new-password' : 'current-password';
+    $('#authError').textContent = ''; $('#authInfo').classList.add('hidden');
+  }));
+
+  const AUTH_ERRORS = {
+    'Invalid login credentials': 'البريد الإلكتروني أو كلمة المرور غير صحيحة',
+    'Email not confirmed': 'لم يتم تأكيد بريدك الإلكتروني بعد. افتح رسالة التأكيد في بريدك.',
+    'User already registered': 'هذا البريد مسجّل مسبقًا، استخدم «تسجيل الدخول»',
+  };
+  const authErr = (e) => AUTH_ERRORS[e.message] || e.message;
+
   function showAuth() {
     $('#app').classList.add('hidden');
     $('#auth').classList.remove('hidden');
-    $('#authUser').focus();
   }
 
-  $('#authForm').addEventListener('submit', (e) => {
+  $('#authForm').addEventListener('submit', async (e) => {
     e.preventDefault();
-    $('#authError').textContent = '';
-    socket.emit('auth', {
-      username: $('#authUser').value, password: $('#authPass').value, name: $('#authName').value,
-    }, (res) => {
-      if (res.error) return ($('#authError').textContent = res.error);
-      localStorage.setItem(TOKEN_KEY, res.token);
+    const btn = $('#authSubmit');
+    $('#authError').textContent = ''; $('#authInfo').classList.add('hidden');
+    const email = $('#authEmail').value.trim();
+    const password = $('#authPass').value;
+    btn.disabled = true;
+    try {
+      if (authMode === 'login') {
+        const { error } = await sb.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+      } else {
+        const username = $('#authUser').value.trim().toLowerCase();
+        const name = $('#authName').value.trim() || username;
+        if (!/^[a-z0-9_.]{3,24}$/.test(username)) throw new Error('اسم المستخدم يجب أن يكون 3-24 حرفًا إنجليزيًا أو أرقامًا');
+        const { data: taken, error: tErr } = await sb.rpc('username_taken', { p_username: username });
+        if (tErr) throw tErr;
+        if (taken) throw new Error('اسم المستخدم محجوز، اختر اسمًا آخر');
+        const { data, error } = await sb.auth.signUp({
+          email, password, options: { data: { username, name }, emailRedirectTo: location.origin + location.pathname },
+        });
+        if (error) throw error;
+        if (!data.session) {
+          $('#authInfo').textContent = 'تم إنشاء الحساب! أرسلنا رابط تأكيد إلى بريدك الإلكتروني، افتحه ثم سجّل الدخول.';
+          $('#authInfo').classList.remove('hidden');
+        }
+      }
       $('#authPass').value = '';
-    });
+    } catch (err) {
+      $('#authError').textContent = authErr(err);
+    } finally { btn.disabled = false; }
   });
 
-  function tryResume() {
-    const token = localStorage.getItem(TOKEN_KEY);
-    if (!token) return showAuth();
-    socket.emit('resume', { token }, (res) => {
-      if (res.error) { localStorage.removeItem(TOKEN_KEY); showAuth(); }
-    });
-  }
-  socket.on('connect', tryResume);
-  socket.on('disconnect', () => toast('انقطع الاتصال… جارٍ إعادة المحاولة'));
+  sb.auth.onAuthStateChange((event, session) => {
+    if (session?.user) {
+      if (!state.started) setTimeout(() => start(session.user), 0);
+    } else if (event === 'SIGNED_OUT' || event === 'INITIAL_SESSION') {
+      stop();
+      showAuth();
+    }
+  });
 
-  $('#logoutBtn').addEventListener('click', () => {
+  $('#logoutBtn').addEventListener('click', async () => {
     if (!confirm('هل تريد تسجيل الخروج؟')) return;
-    socket.emit('logout', { token: localStorage.getItem(TOKEN_KEY) });
-    localStorage.removeItem(TOKEN_KEY);
+    await touchLastSeen();
+    await sb.auth.signOut();
     location.reload();
   });
 
-  // ---------- البيانات الأولية ----------
-  socket.on('init', ({ me, users, chats }) => {
-    state.me = me;
-    state.users = new Map(users.map((u) => [u.username, u]));
-    state.chats = new Map(chats.map((c) => [c.id, c]));
+  // ---------- التشغيل ----------
+  async function start(user) {
+    state.started = true;
+    const [{ data: profiles, error: pErr }] = await Promise.all([sb.from('profiles').select('*')]);
+    if (pErr) { toast('تعذّر تحميل البيانات: ' + pErr.message); state.started = false; return; }
+    state.users = new Map(profiles.map((p) => [p.id, p]));
+    state.me = state.users.get(user.id);
+    if (!state.me) { toast('لم يُعثر على ملفك الشخصي'); state.started = false; return; }
+
+    await loadChats();
     $('#auth').classList.add('hidden');
     $('#app').classList.remove('hidden');
     renderMe();
     renderList();
-    if (state.current && state.chats.has(state.current)) openChat(state.current);
+    subscribe();
+    sb.rpc('mark_delivered');
+    touchLastSeen();
+    heartbeat = setInterval(touchLastSeen, 60e3);
     if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
-  });
+  }
+
+  function stop() {
+    state.started = false;
+    clearInterval(heartbeat);
+    if (dbChannel) sb.removeChannel(dbChannel);
+    if (lobby) sb.removeChannel(lobby);
+    dbChannel = lobby = null;
+  }
+
+  function touchLastSeen() {
+    if (!state.me) return Promise.resolve();
+    return sb.from('profiles').update({ last_seen: new Date().toISOString() }).eq('id', state.me.id);
+  }
+  window.addEventListener('pagehide', touchLastSeen);
+
+  async function loadChats() {
+    const { data, error } = await sb.rpc('my_chats');
+    if (error) return toast('تعذّر تحميل المحادثات: ' + error.message);
+    const next = new Map();
+    for (const c of data) {
+      next.set(c.id, {
+        id: c.id, type: c.type, name: c.name, created_at: new Date(c.created_at).getTime(),
+        members: new Map((c.members || []).map((m) => [m.user_id, m])),
+        last: c.last_message ? toMsg(c.last_message) : null,
+        unread: c.unread || 0,
+      });
+    }
+    state.chats = next;
+  }
+  const refreshChats = debounce(async () => {
+    await loadChats(); renderList();
+    if (state.current && state.chats.has(state.current)) renderHeader();
+  }, 250);
 
   function renderMe() {
-    const u = state.users.get(state.me.username) || state.me;
-    $('#meBtn').innerHTML = avatarHtml({ name: u.name, color: u.color }, 'sm');
+    $('#meBtn').innerHTML = avatarHtml({ name: state.me.name, color: state.me.color }, 'sm');
   }
+
+  // ---------- Realtime ----------
+  function subscribe() {
+    dbChannel = sb.channel('db-changes')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (p) => onMessage(toMsg(p.new)))
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'messages' }, (p) => onMessageUpdate(toMsg(p.new)))
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_members', filter: `user_id=eq.${state.me.id}` }, refreshChats)
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_members' }, (p) => onReceipt(p.new))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, (p) => onProfile(p.new))
+      .subscribe();
+
+    lobby = sb.channel('lobby', { config: { presence: { key: state.me.id }, broadcast: { self: false } } })
+      .on('presence', { event: 'sync' }, () => {
+        state.online = new Set(Object.keys(lobby.presenceState()));
+        renderList(); if (state.current) renderHeader();
+      })
+      .on('broadcast', { event: 'typing' }, ({ payload }) => onTyping(payload))
+      .subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') await lobby.track({ at: Date.now() });
+      });
+  }
+
+  const deliveredSoon = debounce(() => sb.rpc('mark_delivered'), 400);
+
+  function onMessage(m) {
+    const chat = state.chats.get(m.chatId);
+    if (!chat) return refreshChats();
+    const mine = m.from === state.me.id;
+    chat.last = m;
+    stopTyping(m.chatId, m.from);
+
+    const arr = state.messages.get(m.chatId);
+    if (arr && !arr.some((x) => x.id === m.id)) {
+      const tmp = mine ? arr.findIndex((x) => x.pending && x.text === m.text && !!x.imagePath === !!m.imagePath) : -1;
+      if (tmp >= 0) arr[tmp] = m; else arr.push(m);
+    }
+
+    if (!mine && !m.system) deliveredSoon();
+    if (m.chatId === state.current) {
+      renderMessages(mine);
+      if (!mine) markRead();
+    } else if (!mine && !m.system) {
+      chat.unread = (chat.unread || 0) + 1;
+    }
+    if (!mine && !m.system && (m.chatId !== state.current || document.hidden)) notify(chat, m);
+    renderList();
+  }
+
+  function onMessageUpdate(m) {
+    const arr = state.messages.get(m.chatId) || [];
+    const i = arr.findIndex((x) => x.id === m.id);
+    if (i >= 0) arr[i] = m;
+    const chat = state.chats.get(m.chatId);
+    if (chat?.last?.id === m.id) chat.last = m;
+    if (m.chatId === state.current) renderMessages();
+    renderList();
+  }
+
+  function onReceipt(row) {
+    const chat = state.chats.get(row.chat_id);
+    if (!chat) return;
+    chat.members.set(row.user_id, row);
+    if (row.chat_id === state.current) renderMessages();
+    renderList();
+  }
+
+  function onProfile(p) {
+    if (!p?.id) return;
+    state.users.set(p.id, p);
+    if (p.id === state.me.id) { state.me = p; renderMe(); }
+    renderList();
+    if (state.current) renderHeader();
+  }
+
+  // ---------- مؤشر الكتابة ----------
+  function onTyping({ chatId, userId, typing }) {
+    if (!state.chats.has(chatId)) return;
+    if (!state.typing.has(chatId)) state.typing.set(chatId, new Map());
+    const map = state.typing.get(chatId);
+    clearTimeout(map.get(userId));
+    if (typing) map.set(userId, setTimeout(() => stopTyping(chatId, userId), 6000));
+    else map.delete(userId);
+    renderList(); if (chatId === state.current) renderHeader();
+  }
+  function stopTyping(chatId, userId) {
+    const map = state.typing.get(chatId);
+    if (!map || !map.has(userId)) return;
+    clearTimeout(map.get(userId)); map.delete(userId);
+    renderList(); if (chatId === state.current) renderHeader();
+  }
+  const typersOf = (chatId) => [...(state.typing.get(chatId)?.keys() || [])];
 
   // ---------- القائمة الجانبية ----------
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => {
@@ -151,8 +332,8 @@
   $('#search').addEventListener('input', renderList);
 
   function renderList() {
+    if (!state.me) return;
     const q = $('#search').value.trim().toLowerCase();
-    const list = $('#list');
     let html = '';
 
     const total = [...state.chats.values()].reduce((n, c) => n + (c.unread || 0), 0);
@@ -164,18 +345,18 @@
       const chats = [...state.chats.values()]
         .filter((c) => c.last || c.type === 'group')
         .filter((c) => !q || chatInfo(c).name.toLowerCase().includes(q))
-        .sort((a, b) => (b.last?.ts || b.createdAt) - (a.last?.ts || a.createdAt));
+        .sort((a, b) => (b.last?.ts || b.created_at) - (a.last?.ts || a.created_at));
       for (const c of chats) {
         const info = chatInfo(c);
-        const typers = state.typing.get(c.id);
-        let last;
-        if (typers && typers.size) {
-          last = `<span class="typing">${c.type === 'group' ? esc(state.users.get([...typers][0])?.name) + ' ' : ''}يكتب…</span>`;
+        const typers = typersOf(c.id);
+        let last = '';
+        if (typers.length) {
+          last = `<span class="typing">${c.type === 'group' ? esc(state.users.get(typers[0])?.name) + ' ' : ''}يكتب…</span>`;
         } else if (c.last) {
-          const mine = c.last.from === state.me.username && !c.last.system;
+          const mine = c.last.from === state.me.id && !c.last.system;
           const who = c.type === 'group' && !c.last.system ? (mine ? 'أنت: ' : esc(state.users.get(c.last.from)?.name || '') + ': ') : '';
           last = (mine && !c.last.deleted ? statusIcon(c.last) : '') + who + previewText(c.last);
-        } else last = '';
+        }
         html += `<li class="item ${c.id === state.current ? 'active' : ''}" data-chat="${c.id}">
           ${avatarHtml(info)}
           <div class="item-body">
@@ -187,38 +368,38 @@
       if (!chats.length) html = `<li class="list-empty">${q ? 'لا توجد نتائج' : 'لا توجد محادثات بعد.<br>افتح «جهات الاتصال» وابدأ محادثة.'}</li>`;
     } else {
       const users = [...state.users.values()]
-        .filter((u) => u.username !== state.me.username)
+        .filter((u) => u.id !== state.me.id)
         .filter((u) => !q || u.name.toLowerCase().includes(q) || u.username.includes(q))
-        .sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name, 'ar'));
+        .sort((a, b) => (state.online.has(b.id) - state.online.has(a.id)) || a.name.localeCompare(b.name, 'ar'));
       html += `<li class="list-label">مستخدمو مِرسال (${users.length})</li>`;
       for (const u of users) {
-        html += `<li class="item" data-user="${esc(u.username)}">
-          ${avatarHtml(u)}
+        const on = state.online.has(u.id);
+        html += `<li class="item" data-user="${u.id}">
+          ${avatarHtml({ ...u, online: on })}
           <div class="item-body">
             <div class="item-row"><span class="item-name">${esc(u.name)}</span><span class="item-time" dir="ltr">@${esc(u.username)}</span></div>
-            <div class="item-row"><span class="item-last">${esc(u.online ? 'متصل الآن' : u.about)}</span></div>
+            <div class="item-row"><span class="item-last">${esc(on ? 'متصل الآن' : u.about)}</span></div>
           </div></li>`;
       }
-      if (!users.length) html += `<li class="list-empty">لا يوجد مستخدمون آخرون بعد.<br>افتح التطبيق في نافذة أخرى وأنشئ حسابًا ثانيًا للتجربة.</li>`;
+      if (!users.length) html += `<li class="list-empty">لا يوجد مستخدمون آخرون بعد.<br>ادعُ أصدقاءك لإنشاء حسابات.</li>`;
     }
-    list.innerHTML = html;
+    $('#list').innerHTML = html;
   }
 
-  $('#list').addEventListener('click', (e) => {
+  $('#list').addEventListener('click', async (e) => {
     const li = e.target.closest('.item');
     if (!li) return;
     if (li.dataset.chat) return openChat(li.dataset.chat);
-    socket.emit('open_dm', { username: li.dataset.user }, (res) => {
-      if (res.error) return toast(res.error);
-      if (!state.chats.has(res.chat.id)) state.chats.set(res.chat.id, res.chat);
-      $('#search').value = '';
-      document.querySelector('.tab[data-tab="chats"]').click();
-      openChat(res.chat.id);
-    });
+    const { data: chatId, error } = await sb.rpc('get_or_create_dm', { p_other: li.dataset.user });
+    if (error) return toast(error.message);
+    if (!state.chats.has(chatId)) await loadChats();
+    $('#search').value = '';
+    document.querySelector('.tab[data-tab="chats"]').click();
+    openChat(chatId);
   });
 
   // ---------- فتح محادثة ----------
-  function openChat(chatId) {
+  async function openChat(chatId) {
     state.current = chatId;
     setReply(null);
     $('#emojiPanel').classList.add('hidden');
@@ -228,13 +409,18 @@
     renderHeader();
     renderList();
     $('#messages').innerHTML = '';
-    socket.emit('history', { chatId }, (res) => {
-      if (res.error || state.current !== chatId) return;
-      state.messages.set(chatId, res.messages);
-      renderMessages(true);
-      markRead();
-    });
     if (matchMedia('(min-width: 761px)').matches) $('#input').focus();
+
+    const { data, error } = await sb.from('messages').select('*')
+      .eq('chat_id', chatId).order('created_at', { ascending: false }).limit(300);
+    if (error) return toast(error.message);
+    if (state.current !== chatId) return;
+    // ادمج مع أي رسائل وصلت أثناء التحميل
+    const loaded = data.reverse().map(toMsg);
+    const extra = (state.messages.get(chatId) || []).filter((m) => !loaded.some((x) => x.id === m.id) && m.ts >= (loaded.at(-1)?.ts || 0));
+    state.messages.set(chatId, [...loaded, ...extra]);
+    renderMessages(true);
+    markRead();
   }
 
   $('#backBtn').addEventListener('click', () => {
@@ -251,39 +437,44 @@
     const info = chatInfo(chat);
     $('#chatAvatar').outerHTML = avatarHtml(info).replace('class="avatar', 'id="chatAvatar" class="avatar');
     $('#chatName').textContent = info.name;
-    const typers = state.typing.get(chat.id);
+    const typers = typersOf(chat.id);
     const st = $('#chatStatus');
-    if (typers && typers.size) {
-      st.textContent = chat.type === 'group' ? [...typers].map((u) => state.users.get(u)?.name).join('، ') + ' يكتب…' : 'يكتب…';
+    if (typers.length) {
+      st.textContent = chat.type === 'group' ? typers.map((u) => state.users.get(u)?.name).join('، ') + ' يكتب…' : 'يكتب…';
       st.classList.add('typing');
     } else {
       st.classList.remove('typing');
       st.textContent = chat.type === 'group'
-        ? chat.members.map((u) => (u === state.me.username ? 'أنت' : state.users.get(u)?.name)).join('، ')
+        ? [...chat.members.keys()].map((u) => (u === state.me.id ? 'أنت' : state.users.get(u)?.name)).join('، ')
         : lastSeenText(info.user);
     }
   }
 
   // ---------- عرض الرسائل ----------
+  function findMsg(chatId, id) { return (state.messages.get(chatId) || []).find((x) => x.id === id); }
+
   function msgHtml(m, prev) {
     let out = '';
     if (!prev || !sameDay(prev.ts, m.ts)) out += `<div class="day">${fmtDay(m.ts)}</div>`;
     if (m.system) return out + `<div class="sys">${esc(m.text)}</div>`;
 
-    const chat = state.chats.get(m.chatId || state.current);
-    const mine = m.from === state.me.username;
+    const chat = state.chats.get(m.chatId);
+    const mine = m.from === state.me.id;
     const first = !prev || prev.from !== m.from || prev.system || !sameDay(prev.ts, m.ts) || m.ts - prev.ts > 5 * 60e3;
     const sender = state.users.get(m.from);
     let body = '';
-    if (chat?.type === 'group' && !mine && first) body += `<div class="who" style="color:${sender?.color}">${esc(sender?.name || m.from)}</div>`;
+    if (chat?.type === 'group' && !mine && first) body += `<div class="who" style="color:${esc(sender?.color)}">${esc(sender?.name || '؟')}</div>`;
     if (m.deleted) {
       body += `<span class="text">🚫 ${mine ? 'لقد حذفت هذه الرسالة' : 'تم حذف هذه الرسالة'}</span>`;
     } else {
-      if (m.reply) {
-        const rName = m.reply.from === state.me.username ? 'أنت' : state.users.get(m.reply.from)?.name || '';
-        body += `<div class="quote" data-jump="${m.reply.id}"><b>${esc(rName)}</b>${esc(m.reply.text) || '🚫 رسالة محذوفة'}</div>`;
+      if (m.replyTo) {
+        const r = findMsg(m.chatId, m.replyTo);
+        const rName = !r ? '' : r.from === state.me.id ? 'أنت' : state.users.get(r.from)?.name || '';
+        const rText = !r ? 'رسالة سابقة' : r.deleted ? '🚫 رسالة محذوفة' : (r.text || '📷 صورة');
+        body += `<div class="quote" data-jump="${m.replyTo}"><b>${esc(rName)}</b>${esc(rText)}</div>`;
       }
-      if (m.image) body += `<img class="photo" src="${esc(m.image)}" alt="صورة" loading="lazy" />`;
+      if (m.localImage) body += `<img class="photo" src="${m.localImage}" alt="صورة" />`;
+      else if (m.imagePath) body += `<img class="photo" data-path="${esc(m.imagePath)}" alt="صورة" />`;
       if (m.text) body += `<span class="text">${linkify(m.text)}</span>`;
     }
     const meta = `<span class="meta">${fmtTime(m.ts)}${mine && !m.deleted ? statusIcon(m) : ''}</span>`;
@@ -299,24 +490,40 @@
   }
 
   function renderMessages(forceBottom) {
+    if (!state.current) return;
     const box = $('#messages');
     const stick = forceBottom || nearBottom();
     const msgs = state.messages.get(state.current) || [];
     box.innerHTML = msgs.map((m, i) => msgHtml(m, msgs[i - 1])).join('');
-    if (stick) scrollBottom();
-  }
-  function scrollBottom() {
-    const box = $('#messages');
-    box.scrollTop = box.scrollHeight;
-    box.querySelectorAll('img.photo').forEach((img) => !img.complete && img.addEventListener('load', () => { box.scrollTop = box.scrollHeight; }, { once: true }));
+    loadImages(stick);
+    if (stick) box.scrollTop = box.scrollHeight;
   }
 
+  // الصور في حاوية خاصة: نطلب روابط موقّعة مؤقتة
+  async function loadImages(stick) {
+    const imgs = [...document.querySelectorAll('#messages img[data-path]')];
+    const missing = [...new Set(imgs.map((i) => i.dataset.path).filter((p) => !signedUrls.has(p)))];
+    if (missing.length) {
+      const { data } = await sb.storage.from(BUCKET).createSignedUrls(missing, 3600);
+      (data || []).forEach((d) => d.signedUrl && signedUrls.set(d.path, d.signedUrl));
+    }
+    const box = $('#messages');
+    document.querySelectorAll('#messages img[data-path]').forEach((img) => {
+      const url = signedUrls.get(img.dataset.path);
+      if (url && img.src !== url) {
+        img.src = url;
+        if (stick) img.addEventListener('load', () => { box.scrollTop = box.scrollHeight; }, { once: true });
+      }
+    });
+  }
+  setInterval(() => signedUrls.clear(), 50 * 60e3);
+
   $('#messages').addEventListener('scroll', () => $('#toBottom').classList.toggle('hidden', nearBottom()));
-  $('#toBottom').addEventListener('click', scrollBottom);
+  $('#toBottom').addEventListener('click', () => { const b = $('#messages'); b.scrollTop = b.scrollHeight; });
 
   $('#messages').addEventListener('click', (e) => {
     const img = e.target.closest('img.photo');
-    if (img) { $('#viewer img').src = img.src; $('#viewer').classList.remove('hidden'); return; }
+    if (img?.src) { $('#viewer img').src = img.src; $('#viewer').classList.remove('hidden'); return; }
     const q = e.target.closest('[data-jump]');
     if (q) {
       const el = $(`.msg[data-id="${q.dataset.jump}"]`);
@@ -325,11 +532,12 @@
     }
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
-    const id = btn.closest('.msg').dataset.id;
-    const m = (state.messages.get(state.current) || []).find((x) => x.id === id);
+    const m = findMsg(state.current, btn.closest('.msg').dataset.id);
     if (!m) return;
     if (btn.dataset.act === 'reply') setReply(m);
-    if (btn.dataset.act === 'delete' && confirm('حذف هذه الرسالة لدى الجميع؟')) socket.emit('delete_message', { chatId: state.current, msgId: id });
+    if (btn.dataset.act === 'delete' && confirm('حذف هذه الرسالة لدى الجميع؟')) {
+      sb.rpc('delete_message', { p_id: m.id }).then(({ error }) => error && toast(error.message));
+    }
   });
   $('#viewer').addEventListener('click', () => $('#viewer').classList.add('hidden'));
 
@@ -337,7 +545,7 @@
     state.replyTo = m;
     $('#replyBar').classList.toggle('hidden', !m);
     if (!m) return;
-    $('#replyWho').textContent = m.from === state.me.username ? 'أنت' : state.users.get(m.from)?.name || '';
+    $('#replyWho').textContent = m.from === state.me.id ? 'أنت' : state.users.get(m.from)?.name || '';
     $('#replyText').textContent = m.text || '📷 صورة';
     $('#input').focus();
   }
@@ -347,7 +555,7 @@
     if (!state.current || document.hidden) return;
     const chat = state.chats.get(state.current);
     if (chat && chat.unread) { chat.unread = 0; renderList(); }
-    socket.emit('read', { chatId: state.current });
+    sb.rpc('mark_read', { p_chat: state.current });
   }
   document.addEventListener('visibilitychange', markRead);
 
@@ -359,38 +567,63 @@
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('#composer').requestSubmit(); }
   });
 
-  let typingTimer = null, typingSent = false;
+  let typingTimer = null, typingChat = null;
   function sendTyping(on) {
-    if (!state.current) return;
-    if (on && !typingSent) { socket.emit('typing', { chatId: state.current, typing: true }); typingSent = true; }
+    if (!lobby) return;
+    if (on && !typingChat && state.current) {
+      typingChat = state.current;
+      lobby.send({ type: 'broadcast', event: 'typing', payload: { chatId: typingChat, userId: state.me.id, typing: true } });
+    }
     clearTimeout(typingTimer);
     if (on) typingTimer = setTimeout(() => sendTyping(false), 2500);
-    else if (typingSent) { socket.emit('typing', { chatId: state.current, typing: false }); typingSent = false; }
+    else if (typingChat) {
+      lobby.send({ type: 'broadcast', event: 'typing', payload: { chatId: typingChat, userId: state.me.id, typing: false } });
+      typingChat = null;
+    }
   }
 
-  function send(payload) {
+  async function send({ text = '', blob = null, localImage = null }) {
     const chatId = state.current;
+    const replyTo = state.replyTo?.id || null;
     const tempId = 'tmp-' + Math.random().toString(36).slice(2);
-    const temp = {
-      id: tempId, chatId, from: state.me.username, text: payload.text || '', image: payload.preview || null,
-      reply: state.replyTo ? { id: state.replyTo.id, from: state.replyTo.from, text: state.replyTo.text || '📷 صورة' } : null,
-      ts: Date.now(), readBy: [], deliveredTo: [], pending: true,
-    };
+    const temp = { id: tempId, chatId, from: state.me.id, text, imagePath: blob ? 'pending' : null, localImage, replyTo, ts: Date.now(), pending: true };
     const list = state.messages.get(chatId) || [];
     list.push(temp);
     state.messages.set(chatId, list);
     renderMessages(true);
-    socket.emit('send', { chatId, text: payload.text, image: payload.image, replyTo: state.replyTo?.id }, (res) => {
+    setReply(null);
+
+    const fail = (msg) => {
       const arr = state.messages.get(chatId) || [];
       const i = arr.findIndex((x) => x.id === tempId);
-      if (res.error) { if (i >= 0) arr.splice(i, 1); toast(res.error); }
-      else if (i >= 0) {
-        // إن وصلت الرسالة الحقيقية قبل الرد، احذف المؤقتة
-        if (arr.some((x) => x.id === res.id)) arr.splice(i, 1); else arr[i].id = res.id;
-      }
+      if (i >= 0) arr.splice(i, 1);
       if (state.current === chatId) renderMessages();
-    });
-    setReply(null);
+      toast(msg);
+    };
+
+    let imagePath = null;
+    if (blob) {
+      imagePath = `${chatId}/${crypto.randomUUID()}.jpg`;
+      const { error } = await sb.storage.from(BUCKET).upload(imagePath, blob, { contentType: blob.type || 'image/jpeg' });
+      if (error) return fail('تعذّر رفع الصورة: ' + error.message);
+      signedUrls.delete(imagePath);
+      temp.imagePath = imagePath;
+    }
+
+    const { data, error } = await sb.from('messages')
+      .insert({ chat_id: chatId, sender_id: state.me.id, body: text, image_path: imagePath, reply_to: replyTo })
+      .select().single();
+    if (error) return fail('تعذّر الإرسال: ' + error.message);
+
+    const real = toMsg(data);
+    const arr = state.messages.get(chatId) || [];
+    const i = arr.findIndex((x) => x.id === tempId);
+    if (arr.some((x) => x.id === real.id)) { if (i >= 0) arr.splice(i, 1); }
+    else if (i >= 0) arr[i] = { ...real, localImage };
+    const chat = state.chats.get(chatId);
+    if (chat && (!chat.last || chat.last.ts <= real.ts)) chat.last = real;
+    if (state.current === chatId) renderMessages();
+    renderList();
   }
 
   $('#composer').addEventListener('submit', (e) => {
@@ -409,33 +642,30 @@
     if (!file || !state.current) return;
     if (!file.type.startsWith('image/')) return toast('يمكن إرسال الصور فقط');
     try {
-      const dataUrl = await compressImage(file);
+      const { blob, url } = await compressImage(file);
       const caption = input.value.trim();
       input.value = ''; autoGrow();
-      send({ image: dataUrl, preview: dataUrl, text: caption });
+      send({ text: caption, blob, localImage: url });
     } catch { toast('تعذّرت قراءة الصورة'); }
   });
 
-  // تصغير الصور الكبيرة قبل الإرسال
+  // تصغير الصورة إلى 1600px كحد أقصى وتحويلها إلى JPEG
   function compressImage(file) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
         const max = 1600;
-        let { width: w, height: h } = img;
-        if (file.type === 'image/gif' && file.size < 3.5e6) { URL.revokeObjectURL(img.src); return readAsDataUrl(file).then(resolve, reject); }
-        const scale = Math.min(1, max / Math.max(w, h));
-        w = Math.round(w * scale); h = Math.round(h * scale);
-        const c = document.createElement('canvas'); c.width = w; c.height = h;
-        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        const scale = Math.min(1, max / Math.max(img.width, img.height));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
         URL.revokeObjectURL(img.src);
-        resolve(c.toDataURL('image/jpeg', 0.85));
+        c.toBlob((blob) => (blob ? resolve({ blob, url: URL.createObjectURL(blob) }) : reject()), 'image/jpeg', 0.85);
       };
       img.onerror = reject;
       img.src = URL.createObjectURL(file);
     });
   }
-  const readAsDataUrl = (f) => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); });
 
   // ---------- الرموز التعبيرية ----------
   const EMOJI = '😀 😁 😂 🤣 😊 😍 🥰 😘 😎 🤩 🤔 🙄 😴 😢 😭 😡 🥳 😇 🙃 😉 😋 🤗 🤭 😅 😬 🥺 😱 🤯 👍 👎 👏 🙏 💪 🤝 👋 ✌️ 👌 ❤️ 🧡 💛 💚 💙 💜 🖤 💔 🔥 ✨ 🎉 🎂 🌹 🌙 ☀️ ⭐ ☕ 🍕 ⚽ 📷 🎵 ✅ ❌'.split(' ');
@@ -447,77 +677,6 @@
     input.value = input.value.slice(0, s) + b.textContent + input.value.slice(en);
     input.selectionStart = input.selectionEnd = s + b.textContent.length;
     input.focus(); autoGrow();
-  });
-
-  // ---------- أحداث الخادم ----------
-  socket.on('message', (m) => {
-    const chat = state.chats.get(m.chatId);
-    if (!chat) return;
-    chat.last = m;
-    const mine = m.from === state.me.username;
-    const typers = state.typing.get(m.chatId); if (typers) typers.delete(m.from);
-
-    const arr = state.messages.get(m.chatId);
-    if (arr && !arr.some((x) => x.id === m.id)) {
-      // استبدل النسخة المؤقتة المطابقة إن وُجدت
-      const tmp = mine ? arr.findIndex((x) => x.pending && x.text === m.text && !!x.image === !!m.image) : -1;
-      if (tmp >= 0) arr[tmp] = m; else arr.push(m);
-    }
-
-    if (m.chatId === state.current) {
-      renderMessages(mine);
-      renderHeader();
-      if (!mine) markRead();
-    } else if (!mine) {
-      chat.unread = (chat.unread || 0) + 1;
-    }
-    if (!mine && (m.chatId !== state.current || document.hidden)) notify(chat, m);
-    renderList();
-  });
-
-  socket.on('status', ({ chatId, ids, deliveredTo, readBy }) => {
-    const sets = [state.messages.get(chatId) || [], [state.chats.get(chatId)?.last].filter(Boolean)];
-    for (const arr of sets) for (const m of arr) {
-      if (!ids.includes(m.id)) continue;
-      if (deliveredTo && !m.deliveredTo.includes(deliveredTo)) m.deliveredTo.push(deliveredTo);
-      if (readBy) {
-        if (!m.readBy.includes(readBy)) m.readBy.push(readBy);
-        if (!m.deliveredTo.includes(readBy)) m.deliveredTo.push(readBy);
-      }
-    }
-    if (chatId === state.current) renderMessages();
-    renderList();
-  });
-
-  socket.on('deleted', ({ chatId, msgId }) => {
-    const apply = (m) => { if (m && m.id === msgId) { m.deleted = true; m.text = ''; m.image = null; m.reply = null; } };
-    (state.messages.get(chatId) || []).forEach(apply);
-    apply(state.chats.get(chatId)?.last);
-    if (chatId === state.current) renderMessages();
-    renderList();
-  });
-
-  socket.on('typing', ({ chatId, username, typing }) => {
-    if (!state.typing.has(chatId)) state.typing.set(chatId, new Set());
-    const set = state.typing.get(chatId);
-    typing ? set.add(username) : set.delete(username);
-    // أمان: أزل مؤشر الكتابة تلقائيًا
-    clearTimeout(set['t' + username]);
-    if (typing) set['t' + username] = setTimeout(() => { set.delete(username); renderList(); if (chatId === state.current) renderHeader(); }, 6000);
-    renderList();
-    if (chatId === state.current) renderHeader();
-  });
-
-  socket.on('presence', (u) => {
-    state.users.set(u.username, u);
-    if (u.username === state.me?.username) { state.me = u; renderMe(); }
-    renderList();
-    if (state.current) renderHeader();
-  });
-  socket.on('user_joined', (u) => { state.users.set(u.username, u); renderList(); });
-  socket.on('chat_created', (c) => {
-    if (!state.chats.has(c.id)) state.chats.set(c.id, c);
-    renderList();
   });
 
   // ---------- الإشعارات ----------
@@ -543,38 +702,42 @@
 
   // ---------- مجموعة جديدة ----------
   $('#newGroupBtn').addEventListener('click', () => {
-    const others = [...state.users.values()].filter((u) => u.username !== state.me.username);
+    const others = [...state.users.values()].filter((u) => u.id !== state.me.id);
     if (!others.length) return toast('لا يوجد مستخدمون آخرون لإضافتهم بعد');
     $('#groupName').value = ''; $('#groupError').textContent = '';
-    $('#groupMembers').innerHTML = others.map((u) => `<li><label><input type="checkbox" value="${esc(u.username)}" />
+    $('#groupMembers').innerHTML = others.map((u) => `<li><label><input type="checkbox" value="${u.id}" />
       ${avatarHtml(u, 'sm')}<span>${esc(u.name)}</span></label></li>`).join('');
     $('#groupDlg').showModal();
   });
-  $('#groupForm').addEventListener('submit', (e) => {
+  $('#groupForm').addEventListener('submit', async (e) => {
     if (e.submitter?.value !== 'ok') return;
     e.preventDefault();
     const members = [...document.querySelectorAll('#groupMembers input:checked')].map((i) => i.value);
-    socket.emit('create_group', { name: $('#groupName').value, members }, (res) => {
-      if (res.error) return ($('#groupError').textContent = res.error);
-      $('#groupDlg').close();
-      state.chats.set(res.chat.id, res.chat);
-      document.querySelector('.tab[data-tab="chats"]').click();
-      openChat(res.chat.id);
-    });
+    if (!members.length) return ($('#groupError').textContent = 'اختر عضوًا واحدًا على الأقل');
+    const { data: chatId, error } = await sb.rpc('create_group', { p_name: $('#groupName').value, p_members: members });
+    if (error) return ($('#groupError').textContent = error.message);
+    $('#groupDlg').close();
+    await loadChats();
+    document.querySelector('.tab[data-tab="chats"]').click();
+    openChat(chatId);
   });
 
   // ---------- الملف الشخصي ----------
   $('#meBtn').addEventListener('click', () => {
-    const u = state.users.get(state.me.username) || state.me;
+    const u = state.me;
     $('#profileAvatar').outerHTML = avatarHtml(u, 'xl').replace('class="avatar', 'id="profileAvatar" class="avatar');
     $('#profileUser').textContent = '@' + u.username;
     $('#profileName').value = u.name;
     $('#profileAbout').value = u.about || '';
     $('#profileDlg').showModal();
   });
-  $('#profileForm').addEventListener('submit', (e) => {
+  $('#profileForm').addEventListener('submit', async (e) => {
     if (e.submitter?.value !== 'ok') return;
-    socket.emit('update_profile', { name: $('#profileName').value, about: $('#profileAbout').value }, () => toast('تم حفظ الملف الشخصي'));
+    const name = $('#profileName').value.trim(), about = $('#profileAbout').value.trim();
+    const { error } = await sb.from('profiles').update({ name, about }).eq('id', state.me.id);
+    if (error) return toast(error.message);
+    onProfile({ ...state.me, name, about });
+    toast('تم حفظ الملف الشخصي');
   });
 
   // ---------- السمة ----------
@@ -587,7 +750,6 @@
     localStorage.setItem('mirsal_theme', dark ? 'dark' : 'light');
   });
 
-  // تحديث أوقات "آخر ظهور" كل دقيقة
   setInterval(() => { if (state.me) { renderList(); if (state.current) renderHeader(); } }, 60e3);
 
   document.addEventListener('keydown', (e) => {
