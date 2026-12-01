@@ -119,6 +119,7 @@
     'Invalid login credentials': 'البريد الإلكتروني أو كلمة المرور غير صحيحة',
     'Email not confirmed': 'لم يتم تأكيد بريدك الإلكتروني بعد. افتح رسالة التأكيد في بريدك.',
     'User already registered': 'هذا البريد مسجّل مسبقًا، استخدم «تسجيل الدخول»',
+    'Database error saving new user': 'تعذّر إنشاء الحساب: اسم المستخدم محجوز أو غير صالح',
   };
   const authErr = (e) => AUTH_ERRORS[e.message] || e.message;
 
@@ -244,7 +245,7 @@
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, (p) => onProfile(p.new))
       .subscribe();
 
-    lobby = sb.channel('lobby', { config: { presence: { key: state.me.id }, broadcast: { self: false } } })
+    lobby = sb.channel('lobby', { config: { private: true, presence: { key: state.me.id }, broadcast: { self: false } } })
       .on('presence', { event: 'sync' }, () => {
         state.online = new Set(Object.keys(lobby.presenceState()));
         renderList(); if (state.current) renderHeader();
