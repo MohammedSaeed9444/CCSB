@@ -187,6 +187,7 @@
     state.users = new Map(profiles.map((p) => [p.id, p]));
     state.me = state.users.get(user.id);
     if (!state.me) { toast('لم يُعثر على ملفك الشخصي'); state.started = false; return; }
+    setSupportUser({ id: user.id, name: state.me.name, username: state.me.username, email: user.email });
 
     await loadChats();
     $('#auth').classList.add('hidden');
@@ -201,11 +202,18 @@
   }
 
   function stop() {
+    setSupportUser(null);
     state.started = false;
     state.me = null; // لا تحديث لـ last_seen بعد الخروج
     clearInterval(heartbeat);
     sb.removeAllChannels();
     dbChannel = lobby = null;
+  }
+
+  // يُخبر نافذة الدعم (RD) بالمستخدم الحالي ليظهر اسمه للموظفين بدل «Visitor».
+  function setSupportUser(u) {
+    window.mirsalSupportUser = u;
+    if (window.Widget && typeof window.Widget.setUser === 'function') window.Widget.setUser(u);
   }
 
   function touchLastSeen() {
